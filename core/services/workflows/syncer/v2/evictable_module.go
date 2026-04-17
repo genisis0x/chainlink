@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -44,11 +45,46 @@ func defaultModuleFactory(ctx context.Context, modCfg *host.ModuleConfig, binary
 	return host.NewModule(ctx, modCfg, binary, opts...)
 }
 
+// closeState wraps a host.ModuleV2 with a CAS-guarded close so the module is
+// closed at most once. It is shared by runtime.AddCleanup (fired on GC) and
+// explicit EvictableModule.Close, both of which race to CAS; host.module.Close
+// is not idempotent (it closes a channel) so double-close would panic.
+//
+// closeState is separate from loadedModule because runtime.AddCleanup forbids
+// the cleanup arg from transitively referencing the cleanup target.
+type closeState struct {
+	mod    host.ModuleV2
+	closed atomic.Bool
+}
+
+func (s *closeState) doClose() {
+	if s.closed.CompareAndSwap(false, true) {
+		s.mod.Close()
+	}
+}
+
+// loadedModule is the weak-pointable holder around a compiled host.ModuleV2.
+// EvictableModule holds it strongly while loaded (L1) and weakly after Evict
+// (L2), so a reload before GC pressure can resurrect the same compiled module
+// and skip both the disk read and the wasm compilation cost.
+type loadedModule struct {
+	state   *closeState
+	cleanup runtime.Cleanup
+}
+
+func newLoadedModule(mod host.ModuleV2) *loadedModule {
+	s := &closeState{mod: mod}
+	h := &loadedModule{state: s}
+	h.cleanup = runtime.AddCleanup(h, (*closeState).doClose, s)
+	return h
+}
+
 // EvictableModule wraps a host.ModuleV2 with idle-eviction and on-demand reload.
 // Trigger registrations and event channels are owned by the engine, not by this module,
 // so evicting the inner module only frees WASM memory without losing trigger connectivity.
 type EvictableModule struct {
-	inner         host.ModuleV2
+	inner         *loadedModule              // L1: strong reference; cleared by Evict and Close
+	weakInner     weak.Pointer[loadedModule] // L2: compiled module survives eviction until GC reclaims the holder
 	mu            sync.RWMutex
 	lastUsed      atomic.Int64
 	binarySize    atomic.Int64
@@ -62,8 +98,6 @@ type EvictableModule struct {
 	store        artifacts.SerialisedModuleStore
 	factory      ModuleFactoryFn
 	metrics      *CacheMetrics
-
-	weakBinary weak.Pointer[[]byte] // L2: raw WASM binary survives eviction until GC pressure
 }
 
 func NewEvictableModule(
@@ -80,8 +114,9 @@ func NewEvictableModule(
 	if factory == nil {
 		factory = defaultModuleFactory
 	}
+	holder := newLoadedModule(inner)
 	m := &EvictableModule{
-		inner:         inner,
+		inner:         holder,
 		workflowID:    workflowID,
 		engineVersion: engineVersion,
 		moduleConfig:  moduleConfig,
@@ -90,6 +125,7 @@ func NewEvictableModule(
 		factory:       factory,
 		metrics:       cm,
 	}
+	m.weakInner = weak.Make(holder)
 	m.lastUsed.Store(time.Now().UnixNano())
 	// Set from the bytes used to build inner (and written by StoreModule) so eviction
 	// before any Execute/reload still contributes to memorySaved; ensureLoaded refreshes.
@@ -103,19 +139,30 @@ func (m *EvictableModule) Start() {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.inner != nil {
-		m.inner.Start()
+		m.inner.state.mod.Start()
 	}
 	m.started.Store(true)
 }
 
 func (m *EvictableModule) Close() {
-	m.closed.Store(true)
+	if m.closed.Swap(true) {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.inner != nil {
-		m.inner.Close()
-		m.inner = nil
+	// Close whichever holder is still reachable: prefer the strong reference,
+	// fall back to the weak one in case the caller Close()s after Evict but
+	// before GC has reaped the holder.
+	h := m.inner
+	if h == nil {
+		h = m.weakInner.Value()
 	}
+	if h != nil {
+		h.cleanup.Stop()
+		h.state.doClose()
+	}
+	m.inner = nil
+	m.weakInner = weak.Pointer[loadedModule]{}
 }
 
 func (m *EvictableModule) IsLegacyDAG() bool {
@@ -131,8 +178,10 @@ func (m *EvictableModule) Execute(ctx context.Context, request *sdkpb.ExecuteReq
 	// RLock. The loop re-checks m.inner under the RLock and retries (bounded by
 	// executePinMaxAttempts) if it was evicted in that gap; each iteration also
 	// checks ctx so cancellation is not starved. Once pinned, RLock is held for
-	// the duration of inner.Execute.
-	var pinned host.ModuleV2
+	// the duration of inner.Execute. We additionally reject holders whose close
+	// has already run (a rare race with cleanup after weak resurrection): the
+	// next iteration falls through ensureLoaded to disk.
+	var pinned *loadedModule
 	for attempt := 0; attempt < executePinMaxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -145,7 +194,7 @@ func (m *EvictableModule) Execute(ctx context.Context, request *sdkpb.ExecuteReq
 		}
 		m.lastUsed.Store(time.Now().UnixNano())
 		m.mu.RLock()
-		if m.inner != nil {
+		if m.inner != nil && !m.inner.state.closed.Load() {
 			pinned = m.inner
 			break
 		}
@@ -155,12 +204,12 @@ func (m *EvictableModule) Execute(ctx context.Context, request *sdkpb.ExecuteReq
 		return nil, fmt.Errorf("%w (workflow_id=%s attempts=%d)", ErrExecutePinExhausted, m.workflowID, executePinMaxAttempts)
 	}
 	defer m.mu.RUnlock()
-	return pinned.Execute(ctx, request, handler)
+	return pinned.state.mod.Execute(ctx, request, handler)
 }
 
 func (m *EvictableModule) ensureLoaded(ctx context.Context) error {
 	m.mu.RLock()
-	if m.inner != nil {
+	if m.inner != nil && !m.inner.state.closed.Load() {
 		m.mu.RUnlock()
 		return nil
 	}
@@ -172,43 +221,52 @@ func (m *EvictableModule) ensureLoaded(ctx context.Context) error {
 	if m.closed.Load() {
 		return errors.New("module is permanently closed")
 	}
-	if m.inner != nil {
+	if m.inner != nil && !m.inner.state.closed.Load() {
 		return nil
 	}
+	// Drop any strong reference to a holder whose cleanup already ran
+	// (possible if cleanup raced with a previous weak resurrection).
+	m.inner = nil
 
-	var binary []byte
-	var reloadSource string
-	if bp := m.weakBinary.Value(); bp != nil {
-		binary = *bp
-		reloadSource = "weak_ref"
-	} else {
-		p, cachedVersion, ok, err := m.store.GetModule(m.workflowID)
-		if err != nil {
-			return fmt.Errorf("failed to get module path: %w", err)
+	// L2: try to resurrect the still-live compiled module weakly held since
+	// Evict. Stopping the cleanup first prevents a queued cleanup from firing
+	// after resurrection; if the cleanup is already mid-run, state.closed will
+	// be true and we fall through to disk.
+	if h := m.weakInner.Value(); h != nil {
+		h.cleanup.Stop()
+		if !h.state.closed.Load() {
+			m.metrics.recordReload(ctx, "weak_ref")
+			m.inner = h
+			return nil
 		}
-		if !ok {
-			return fmt.Errorf("no cached binary for workflow %s", m.workflowID)
-		}
-		if cachedVersion != m.engineVersion {
-			m.metrics.recordVersionMismatch(ctx)
-			lg := m.moduleConfig.Logger
-			if lg != nil {
-				lg.Warnw("rejecting cached module binary: engine version mismatch",
-					"workflowID", m.workflowID,
-					"cachedEngineVersion", cachedVersion,
-					"currentEngineVersion", m.engineVersion)
-			}
-			if delErr := m.store.DeleteModule(m.workflowID); delErr != nil && lg != nil {
-				lg.Warnw("failed to delete stale cached module", "workflowID", m.workflowID, "err", delErr)
-			}
-			return fmt.Errorf("%w (workflow_id=%s cached=%q current=%q)", ErrEngineVersionMismatch, m.workflowID, cachedVersion, m.engineVersion)
-		}
+	}
 
-		binary, err = os.ReadFile(p)
-		if err != nil {
-			return fmt.Errorf("failed to read cached binary: %w", err)
+	// L3: read binary from disk and re-instantiate via the factory.
+	p, cachedVersion, ok, err := m.store.GetModule(m.workflowID)
+	if err != nil {
+		return fmt.Errorf("failed to get module path: %w", err)
+	}
+	if !ok {
+		return fmt.Errorf("no cached binary for workflow %s", m.workflowID)
+	}
+	if cachedVersion != m.engineVersion {
+		m.metrics.recordVersionMismatch(ctx)
+		lg := m.moduleConfig.Logger
+		if lg != nil {
+			lg.Warnw("rejecting cached module binary: engine version mismatch",
+				"workflowID", m.workflowID,
+				"cachedEngineVersion", cachedVersion,
+				"currentEngineVersion", m.engineVersion)
 		}
-		reloadSource = "disk"
+		if delErr := m.store.DeleteModule(m.workflowID); delErr != nil && lg != nil {
+			lg.Warnw("failed to delete stale cached module", "workflowID", m.workflowID, "err", delErr)
+		}
+		return fmt.Errorf("%w (workflow_id=%s cached=%q current=%q)", ErrEngineVersionMismatch, m.workflowID, cachedVersion, m.engineVersion)
+	}
+
+	binary, err := os.ReadFile(p)
+	if err != nil {
+		return fmt.Errorf("failed to read cached binary: %w", err)
 	}
 
 	m.binarySize.Store(int64(len(binary)))
@@ -218,26 +276,26 @@ func (m *EvictableModule) ensureLoaded(ctx context.Context) error {
 		return fmt.Errorf("failed to create module on reload: %w", err)
 	}
 
-	m.metrics.recordReload(ctx, reloadSource)
-
-	binaryHeap := new([]byte)
-	*binaryHeap = binary
-	m.weakBinary = weak.Make(binaryHeap)
+	m.metrics.recordReload(ctx, "disk")
 
 	if m.started.Load() {
 		mod.Start()
 	}
-	m.inner = mod
+	holder := newLoadedModule(mod)
+	m.inner = holder
+	m.weakInner = weak.Make(holder)
 	return nil
 }
 
-// Evict closes the inner module and frees its memory.
-// A subsequent Execute call will reload from disk.
+// Evict releases the strong reference to the inner module so its wasm runtime
+// resources can be reclaimed by the GC. The weak reference survives, so an
+// Execute arriving before GC pressure can skip both disk I/O and wasm
+// compilation (see ensureLoaded's L2 path). The holder's runtime.AddCleanup
+// closes the module when the GC eventually reaps it.
 func (m *EvictableModule) Evict() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.inner != nil && !m.closed.Load() {
-		m.inner.Close()
 		m.inner = nil
 	}
 }
@@ -246,7 +304,7 @@ func (m *EvictableModule) Evict() {
 func (m *EvictableModule) IsLoaded() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.inner != nil
+	return m.inner != nil && !m.inner.state.closed.Load()
 }
 
 // LastUsed returns the last time Execute was called (unix nanoseconds).
