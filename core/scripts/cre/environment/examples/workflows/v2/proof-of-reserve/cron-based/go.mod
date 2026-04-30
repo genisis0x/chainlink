@@ -4,7 +4,7 @@ go 1.26.2
 
 require (
 	github.com/ethereum/go-ethereum v1.17.1
-	github.com/smartcontractkit/chainlink-common v0.11.2-0.20260420210428-afd603dd8f5c
+	github.com/smartcontractkit/chainlink-common v0.11.2-0.20260430141236-8fa0335f3b06
 	github.com/smartcontractkit/chainlink-evm/gethwrappers v0.0.0-20251222115927-36a18321243c
 	github.com/smartcontractkit/chainlink-protos/cre/go v0.0.0-20260420204255-a3f3bdd56877
 	github.com/smartcontractkit/cre-sdk-go v1.5.0

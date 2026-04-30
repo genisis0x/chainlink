@@ -3,7 +3,7 @@ module github.com/smartcontractkit/chainlink/core/scripts/cre/environment/exampl
 go 1.26.2
 
 require (
-	github.com/smartcontractkit/chainlink-common v0.11.2-0.20260420210428-afd603dd8f5c
+	github.com/smartcontractkit/chainlink-common v0.11.2-0.20260430141236-8fa0335f3b06
 	gopkg.in/yaml.v3 v3.0.1
 )
 

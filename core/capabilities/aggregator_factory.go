@@ -38,8 +38,6 @@ func NewAggregator(name string, config values.Map, lggr logger.Logger) (types.Ag
 		return aggregators.NewReduceAggregator(config)
 	case string(LLOStreamsAggregator):
 		return datafeeds.NewLLOAggregator(config)
-	case string(SecureMintAggregator):
-		return datafeeds.NewSecureMintAggregator(config)
 	default:
 		return nil, fmt.Errorf("aggregator %s not supported", name)
 	}
