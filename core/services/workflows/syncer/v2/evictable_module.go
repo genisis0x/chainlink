@@ -45,22 +45,35 @@ func defaultModuleFactory(ctx context.Context, modCfg *host.ModuleConfig, binary
 	return host.NewModule(ctx, modCfg, binary, opts...)
 }
 
-// closeState wraps a host.ModuleV2 with a CAS-guarded close so the module is
-// closed at most once. It is shared by runtime.AddCleanup (fired on GC) and
-// explicit EvictableModule.Close, both of which race to CAS; host.module.Close
-// is not idempotent (it closes a channel) so double-close would panic.
+// onceCloseModule wraps host.ModuleV2 with an idempotent Close.
+// runtime.AddCleanup and explicit EvictableModule.Close both call the same
+// method so the underlying module is closed at most once.
 //
-// closeState is separate from loadedModule because runtime.AddCleanup forbids
-// the cleanup arg from transitively referencing the cleanup target.
-type closeState struct {
-	mod    host.ModuleV2
-	closed atomic.Bool
+// onceCloseModule is separate from loadedModule because runtime.AddCleanup
+// forbids the cleanup arg from transitively referencing the cleanup target.
+type onceCloseModule struct {
+	mod       host.ModuleV2
+	closeOnce sync.Once
+	closed    atomic.Bool
 }
 
-func (s *closeState) doClose() {
-	if s.closed.CompareAndSwap(false, true) {
-		s.mod.Close()
-	}
+func (m *onceCloseModule) Start() {
+	m.mod.Start()
+}
+
+func (m *onceCloseModule) Execute(ctx context.Context, request *sdkpb.ExecuteRequest, handler host.ExecutionHelper) (*sdkpb.ExecutionResult, error) {
+	return m.mod.Execute(ctx, request, handler)
+}
+
+func (m *onceCloseModule) Close() {
+	m.closeOnce.Do(func() {
+		m.closed.Store(true)
+		m.mod.Close()
+	})
+}
+
+func (m *onceCloseModule) IsClosed() bool {
+	return m.closed.Load()
 }
 
 // loadedModule is the weak-pointable holder around a compiled host.ModuleV2.
@@ -68,14 +81,14 @@ func (s *closeState) doClose() {
 // (L2), so a reload before GC pressure can resurrect the same compiled module
 // and skip both the disk read and the wasm compilation cost.
 type loadedModule struct {
-	state   *closeState
+	mod     *onceCloseModule
 	cleanup runtime.Cleanup
 }
 
 func newLoadedModule(mod host.ModuleV2) *loadedModule {
-	s := &closeState{mod: mod}
-	h := &loadedModule{state: s}
-	h.cleanup = runtime.AddCleanup(h, (*closeState).doClose, s)
+	wrapped := &onceCloseModule{mod: mod}
+	h := &loadedModule{mod: wrapped}
+	h.cleanup = runtime.AddCleanup(h, (*onceCloseModule).Close, wrapped)
 	return h
 }
 
@@ -139,7 +152,7 @@ func (m *EvictableModule) Start() {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.inner != nil {
-		m.inner.state.mod.Start()
+		m.inner.mod.Start()
 	}
 	m.started.Store(true)
 }
@@ -157,12 +170,12 @@ func (m *EvictableModule) Close() {
 	if h == nil {
 		h = m.weakInner.Value()
 	}
-	if h != nil {
-		h.cleanup.Stop()
-		h.state.doClose()
-	}
 	m.inner = nil
 	m.weakInner = weak.Pointer[loadedModule]{}
+	if h != nil {
+		h.cleanup.Stop()
+		h.mod.Close()
+	}
 }
 
 func (m *EvictableModule) IsLegacyDAG() bool {
@@ -194,7 +207,7 @@ func (m *EvictableModule) Execute(ctx context.Context, request *sdkpb.ExecuteReq
 		}
 		m.lastUsed.Store(time.Now().UnixNano())
 		m.mu.RLock()
-		if m.inner != nil && !m.inner.state.closed.Load() {
+		if m.inner != nil && !m.inner.mod.IsClosed() {
 			pinned = m.inner
 			break
 		}
@@ -204,12 +217,12 @@ func (m *EvictableModule) Execute(ctx context.Context, request *sdkpb.ExecuteReq
 		return nil, fmt.Errorf("%w (workflow_id=%s attempts=%d)", ErrExecutePinExhausted, m.workflowID, executePinMaxAttempts)
 	}
 	defer m.mu.RUnlock()
-	return pinned.state.mod.Execute(ctx, request, handler)
+	return pinned.mod.Execute(ctx, request, handler)
 }
 
 func (m *EvictableModule) ensureLoaded(ctx context.Context) error {
 	m.mu.RLock()
-	if m.inner != nil && !m.inner.state.closed.Load() {
+	if m.inner != nil && !m.inner.mod.IsClosed() {
 		m.mu.RUnlock()
 		return nil
 	}
@@ -221,7 +234,7 @@ func (m *EvictableModule) ensureLoaded(ctx context.Context) error {
 	if m.closed.Load() {
 		return errors.New("module is permanently closed")
 	}
-	if m.inner != nil && !m.inner.state.closed.Load() {
+	if m.inner != nil && !m.inner.mod.IsClosed() {
 		return nil
 	}
 	// Drop any strong reference to a holder whose cleanup already ran
@@ -229,12 +242,11 @@ func (m *EvictableModule) ensureLoaded(ctx context.Context) error {
 	m.inner = nil
 
 	// L2: try to resurrect the still-live compiled module weakly held since
-	// Evict. Stopping the cleanup first prevents a queued cleanup from firing
-	// after resurrection; if the cleanup is already mid-run, state.closed will
-	// be true and we fall through to disk.
+	// Evict. Stop cleanup before re-promoting so close is not triggered after
+	// resurrection.
 	if h := m.weakInner.Value(); h != nil {
 		h.cleanup.Stop()
-		if !h.state.closed.Load() {
+		if !h.mod.IsClosed() {
 			m.metrics.recordReload(ctx, "weak_ref")
 			m.inner = h
 			return nil
@@ -304,7 +316,7 @@ func (m *EvictableModule) Evict() {
 func (m *EvictableModule) IsLoaded() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.inner != nil && !m.inner.state.closed.Load()
+	return m.inner != nil && !m.inner.mod.IsClosed()
 }
 
 // LastUsed returns the last time Execute was called (unix nanoseconds).
