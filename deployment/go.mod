@@ -7,7 +7,7 @@ replace github.com/smartcontractkit/chainlink/v2 => ../
 
 // Using a separate inline `require` here to avoid surrounding line changes
 // creating potential merge conflicts.
-require github.com/smartcontractkit/chainlink/v2 v2.29.0
+require github.com/smartcontractkit/chainlink/v2 v2.0.0-20260501043654-9ff0a86778e4
 
 require (
 	dario.cat/mergo v1.0.2
